@@ -1,0 +1,7 @@
+fastapi==0.139.0
+uvicorn[standard]==0.34.0
+statsmodels==0.14.6
+pandas==2.2.3
+numpy==2.2.6
+pydantic==2.11.10
+scipy==1.15.3

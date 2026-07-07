@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AirCast — Passenger Forecasting</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<style>
+  :root{
+    --bg:#0b1220; --panel:#111a2e; --border:#1e2a44; --text:#e8edf6;
+    --muted:#8a97b1; --accent:#38bdf8; --hist:#38bdf8; --fc:#f59e0b; --band:rgba(245,158,11,.15);
+  }
+  *{margin:0;padding:0;box-sizing:border-box}
+  body{background:var(--bg);color:var(--text);font-family:'Segoe UI',system-ui,-apple-system,sans-serif;min-height:100vh}
+  .container{max-width:1150px;margin:0 auto;padding:2rem 1.5rem}
+  header{text-align:center;margin-bottom:2rem}
+  header h1{font-size:2.2rem;letter-spacing:-.5px}
+  header h1 .brand{color:var(--accent)}
+  header p{color:var(--muted);margin-top:.4rem}
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:1rem;margin-bottom:1.6rem}
+  .stat{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:1rem 1.2rem}
+  .stat .label{color:var(--muted);font-size:.8rem;text-transform:uppercase;letter-spacing:.08em}
+  .stat .value{font-size:1.5rem;font-weight:700;margin-top:.25rem}
+  .stat .value small{font-size:.85rem;color:var(--muted);font-weight:400}
+  .controls{display:flex;align-items:center;gap:1rem;background:var(--panel);
+    border:1px solid var(--border);border-radius:12px;padding:1rem 1.4rem;margin-bottom:1.4rem;flex-wrap:wrap}
+  .controls label{color:var(--muted);font-size:.95rem}
+  #steps{flex:1;min-width:180px;accent-color:var(--accent)}
+  #stepsVal{font-weight:700;min-width:88px;text-align:right}
+  .chart-wrap{background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:1.2rem}
+  #status{text-align:center;color:var(--muted);margin:.8rem 0;min-height:1.2rem}
+  #status.error{color:#f87171}
+  table{width:100%;border-collapse:collapse;margin-top:1.4rem;background:var(--panel);
+    border:1px solid var(--border);border-radius:14px;overflow:hidden;font-size:.92rem}
+  th,td{padding:.55rem 1rem;text-align:right;border-bottom:1px solid var(--border)}
+  th{background:#0e1626;color:var(--muted);text-transform:uppercase;font-size:.75rem;letter-spacing:.06em}
+  td:first-child,th:first-child{text-align:left}
+  tr:last-child td{border-bottom:none}
+  footer{text-align:center;color:var(--muted);font-size:.85rem;margin-top:2.5rem;
+    padding-top:1.2rem;border-top:1px solid var(--border)}
+</style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <h1><span class="brand">Air</span>Cast</h1>
+    <p>SARIMA forecasting of monthly airline passengers (1949–1960 + horizon)</p>
+  </header>
+
+  <div class="stats">
+    <div class="stat"><div class="label">Model</div><div class="value" style="font-size:1.05rem">SARIMA (2,1,1)(1,0,3,12)</div></div>
+    <div class="stat"><div class="label">Holdout MAPE</div><div class="value" id="mape">—</div></div>
+    <div class="stat"><div class="label">Observations</div><div class="value" id="obs">—</div></div>
+    <div class="stat"><div class="label">Peak forecast</div><div class="value" id="peak">—</div></div>
+  </div>
+
+  <div class="controls">
+    <label for="steps">Forecast horizon</label>
+    <input type="range" id="steps" min="6" max="60" step="6" value="24">
+    <span id="stepsVal">24 months</span>
+  </div>
+
+  <div id="status"></div>
+  <div class="chart-wrap"><canvas id="chart" height="110"></canvas></div>
+
+  <table id="fcTable" style="display:none">
+    <thead><tr><th>Month</th><th>Forecast</th><th>Lower 95%</th><th>Upper 95%</th></tr></thead>
+    <tbody></tbody>
+  </table>
+
+  <footer>SARIMA on log scale &middot; statsmodels &middot; FastAPI &middot; 95% confidence band</footer>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let chart = null, history = [];
+
+function setStatus(msg, isErr=false){ const s=$('status'); s.textContent=msg; s.className=isErr?'error':''; }
+
+async function init(){
+  try{
+    const [h, hist] = await Promise.all([fetch('/health'), fetch('/api/history')]);
+    const health = await h.json(), hd = await hist.json();
+    $('mape').innerHTML = health.holdout_metrics.mape_pct + '<small>%</small>';
+    $('obs').textContent = hd.count;
+    history = hd.series;
+    await refresh();
+  }catch(e){ setStatus('API unreachable. Is the server running?', true); }
+}
+
+async function refresh(){
+  const steps = +$('steps').value;
+  setStatus('Forecasting…');
+  try{
+    const r = await fetch('/api/forecast', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({steps})
+    });
+    if(!r.ok) throw new Error((await r.json()).detail || 'Request failed');
+    const data = await r.json();
+    draw(data.forecast);
+    fillTable(data.forecast);
+    const peak = data.forecast.reduce((a,b)=>b.passengers>a.passengers?b:a);
+    $('peak').innerHTML = Math.round(peak.passengers) + `<small> in ${peak.month}</small>`;
+    setStatus('');
+  }catch(e){ setStatus(e.message, true); }
+}
+
+function draw(fc){
+  const labels = [...history.map(p=>p.month), ...fc.map(p=>p.month)];
+  const histData = [...history.map(p=>p.passengers), ...Array(fc.length).fill(null)];
+  const pad = Array(history.length-1).fill(null);
+  const bridge = history[history.length-1].passengers;
+  const fcData   = [...pad, bridge, ...fc.map(p=>p.passengers)];
+  const lower    = [...pad, bridge, ...fc.map(p=>p.lower_95)];
+  const upper    = [...pad, bridge, ...fc.map(p=>p.upper_95)];
+
+  const css = getComputedStyle(document.documentElement);
+  const cfg = {
+    type:'line',
+    data:{ labels, datasets:[
+      { label:'Historical', data:histData, borderColor:css.getPropertyValue('--hist'), borderWidth:2, pointRadius:0, tension:.25 },
+      { label:'Forecast', data:fcData, borderColor:css.getPropertyValue('--fc'), borderWidth:2, borderDash:[6,4], pointRadius:0, tension:.25 },
+      { label:'Upper 95%', data:upper, borderColor:'transparent', backgroundColor:css.getPropertyValue('--band'), pointRadius:0, fill:'+1' },
+      { label:'Lower 95%', data:lower, borderColor:'transparent', pointRadius:0, fill:false },
+    ]},
+    options:{
+      responsive:true, interaction:{mode:'index', intersect:false},
+      plugins:{
+        legend:{ labels:{ color:css.getPropertyValue('--text'), filter: i => !i.text.includes('95%') } },
+        tooltip:{ callbacks:{ label: c => c.dataset.label + ': ' + (c.parsed.y==null?'—':Math.round(c.parsed.y)) } }
+      },
+      scales:{
+        x:{ ticks:{ color:css.getPropertyValue('--muted'), maxTicksLimit:18 }, grid:{ color:'#1a2337' } },
+        y:{ ticks:{ color:css.getPropertyValue('--muted') }, grid:{ color:'#1a2337' }, title:{display:true, text:'Passengers (thousands)', color:css.getPropertyValue('--muted')} }
+      }
+    }
+  };
+  if(chart){ chart.data = cfg.data; chart.update(); } else { chart = new Chart($('chart'), cfg); }
+}
+
+function fillTable(fc){
+  const tb = $('fcTable').querySelector('tbody');
+  tb.innerHTML = fc.map(p=>
+    `<tr><td>${p.month}</td><td>${Math.round(p.passengers)}</td><td>${Math.round(p.lower_95)}</td><td>${Math.round(p.upper_95)}</td></tr>`).join('');
+  $('fcTable').style.display = '';
+}
+
+$('steps').addEventListener('input', e => { $('stepsVal').textContent = e.target.value + ' months'; });
+$('steps').addEventListener('change', refresh);
+init();
+</script>
+</body>
+</html>
